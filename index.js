@@ -12,6 +12,9 @@
  *    файла, почтовый ящик и настройки: из Reel;
  *  - рефы: читаются живьём из настроек Frame (как это делает Reel при импорте);
  *  - прикрепление блока к сообщению и слежение за разметкой: по мотивам Hearthtide.
+ *
+ * 0.1.1: скрытые через /hide посты, запасной отпечаток для постов без времени,
+ *        подгрузка старых постов («Показать больше»), тосты вместо тихих сбоев.
  */
 
 const MODULE_NAME = 'skit';
@@ -193,6 +196,8 @@ const state = {
     naisteraCatalogTried: false,
     // Идёт генерация основной модели: блоки не двигаем, пока пишется текст.
     generating: false,
+    // Когда началась генерация основной модели: страховка, если событие конца не пришло.
+    generatingSince: 0,
 };
 
 function skitLog(level, ...args) {
@@ -301,12 +306,49 @@ function rawSwipeDate(message, swipeIdx) {
 function getSwipeKey(message, swipeIdx) {
     if (!message) return null;
     const date = rawSwipeDate(message, swipeIdx);
-    if (date === null || date === undefined) return null;
+    if (date === null || date === undefined) return fallbackSwipeKey(message, swipeIdx);
     const count = Array.isArray(message.swipes) ? message.swipes.length : 1;
     for (let i = 0; i < count; i++) {
         if (i !== swipeIdx && rawSwipeDate(message, i) === date) return `${date}#${swipeIdx}`;
     }
     return date;
+}
+
+/**
+ * Запасной отпечаток для поста без времени создания (бывает у импортированных
+ * и очень старых сообщений). Только для поста с одним свайпом: id лежит в
+ * extra сообщения и при смене свайпа не перенесётся.
+ */
+function fallbackSwipeKey(message, swipeIdx) {
+    const count = Array.isArray(message.swipes) ? message.swipes.length : 1;
+    if (count > 1 || swipeIdx !== 0) return null;
+    const id = message.extra?.skit_fb;
+    return typeof id === 'string' && id ? `fb:${id}` : null;
+}
+
+/** Выдаёт посту без времени запасной id. true, если отпечаток теперь есть. */
+function ensureFallbackKey(message) {
+    if (!message) return false;
+    if (getSwipeKey(message, getCurrentSwipeIdx(message))) return true;
+    const count = Array.isArray(message.swipes) ? message.swipes.length : 1;
+    if (count > 1) return false;
+    if (!message.extra || typeof message.extra !== 'object') message.extra = {};
+    message.extra.skit_fb = Math.random().toString(36).slice(2, 12);
+    return !!getSwipeKey(message, getCurrentSwipeIdx(message));
+}
+
+/** Служебное сообщение таверны (нарратор, комментарий, /sys): у него есть extra.type. */
+function isServiceMessage(message) {
+    return !!(message && message.is_system && message.extra?.type);
+}
+
+/**
+ * Пост, к которому можно ставить сценку: ответ персонажа, в том числе скрытый
+ * через /hide (у такого is_system = true, но служебного типа нет).
+ */
+function isBotPost(message) {
+    if (!message || message.is_user) return false;
+    return !isServiceMessage(message);
 }
 
 function getCurrentSwipeIdx(message) {
@@ -346,7 +388,7 @@ function findSwipeByKey(key, hintMessageId = null) {
     }
     for (const messageId of order) {
         const message = chat[messageId];
-        if (!message || message.is_user || message.is_system) continue;
+        if (!isBotPost(message)) continue;
         const swipeCount = Array.isArray(message.swipes) ? message.swipes.length : 1;
         for (let swipeIdx = 0; swipeIdx < swipeCount; swipeIdx++) {
             if (getSwipeKey(message, swipeIdx) === key) return { messageId, swipeIdx };
@@ -398,7 +440,8 @@ async function writeSwipeData(target, patch) {
 function makeTarget(messageId) {
     const message = getContext().chat?.[messageId];
     if (!message) return null;
-    const key = getSwipeKey(message, getCurrentSwipeIdx(message));
+    let key = getSwipeKey(message, getCurrentSwipeIdx(message));
+    if (!key && ensureFallbackKey(message)) key = getSwipeKey(message, getCurrentSwipeIdx(message));
     if (!key) return null;
     return { chatId: getCurrentChatId(), key, messageId };
 }
@@ -479,7 +522,8 @@ function getUserMessageBefore(messageId) {
     const chat = getContext().chat || [];
     for (let i = messageId - 1; i >= 0; i--) {
         const message = chat[i];
-        if (!message || message.is_system) continue;
+        // Служебные пропускаем, скрытые через /hide считаем: боковой модели их видно.
+        if (!message || isServiceMessage(message)) continue;
         if (message.is_user) return cleanMessageText(message.mes, MAX_USER_CHARS);
         return '';
     }
@@ -839,6 +883,7 @@ async function makeScene(messageId) {
     const target = makeTarget(messageId);
     if (!target) {
         skitLog('WARN', `#${messageId}: не нашла свайп, пропуск`);
+        toastr.warning('Не получилось поставить сценку: у этого поста нет отпечатка времени, а свайпов несколько', TOAST_TITLE, { timeOut: 6000 });
         return;
     }
 
@@ -859,7 +904,13 @@ async function makeScene(messageId) {
     const found = findSwipeByKey(target.key, messageId);
     const hadScene = !!(found && readSwipeData(getContext().chat[found.messageId], found.swipeIdx)?.scene);
 
-    await writeSwipeData(target, { status: 'writing', startedAt: Date.now(), error: null, drawError: null });
+    const started = await writeSwipeData(target, { status: 'writing', startedAt: Date.now(), error: null, drawError: null });
+    if (started !== 'ok') {
+        if (state.jobs.get(target.key) === job) state.jobs.delete(target.key);
+        skitLog('WARN', `#${messageId}: не удалось начать запись (${started})`);
+        toastr.warning('Не нашёл этот пост, сценку не ставлю', TOAST_TITLE, { timeOut: 5000 });
+        return;
+    }
     toastr.info('Пишу сценку…', TOAST_TITLE, { timeOut: 2000 });
 
     let raw = '';
@@ -920,6 +971,10 @@ async function makeScene(messageId) {
         drawError: null,
         error: null,
     });
+    if (result === 'swipe-gone') {
+        toastr.warning('Пост пропал, пока писалась сценка', TOAST_TITLE, { timeOut: 5000 });
+        return;
+    }
     // Сценка готова: текст уже на экране, картинка догоняет следом.
     if (result === 'ok') runDraw(target);
 }
@@ -1683,7 +1738,7 @@ function hasSceneData(data) {
 function shouldShow(messageId) {
     const settings = getSettings();
     const message = getContext().chat?.[messageId];
-    if (!settings.enabled || !message || message.is_user || message.is_system) return false;
+    if (!settings.enabled || !isBotPost(message)) return false;
     const text = String(message.mes || '').trim();
     if (!text || text === '...') return false;
     if (hasSceneData(readSwipeData(message))) return true;
@@ -1837,13 +1892,27 @@ function ensureBlocks() {
         removeAllBlocks();
         return;
     }
+    // Кнопки в меню сообщений нужны всегда, даже пока идёт генерация основной модели.
+    addMessageButtons();
+    // Страховка: если событие конца генерации не пришло, через 90 с считаем её законченной.
+    if (state.generating && Date.now() - state.generatingSince > 90000) state.generating = false;
     if (state.generating) return;
     document.querySelectorAll('#chat .mes[mesid]').forEach((mesEl) => {
         const id = Number(mesEl.getAttribute('mesid'));
         if (Number.isNaN(id)) return;
         ensureBlock(id, mesEl);
     });
-    addMessageButtons();
+}
+
+/** Есть ли в DOM ответ без кнопки в меню (подгрузили старые посты, а кнопки нет). */
+function chatNeedsButtons() {
+    const chat = getContext().chat || [];
+    for (const mesEl of document.querySelectorAll('#chat .mes[mesid]')) {
+        const id = Number(mesEl.getAttribute('mesid'));
+        if (Number.isNaN(id) || !isBotPost(chat[id])) continue;
+        if (!mesEl.querySelector('.skt-mes-btn') && (mesEl.querySelector('.extraMesButtons') || mesEl.querySelector('.mes_buttons'))) return true;
+    }
+    return false;
 }
 
 let ensureTimer = null;
@@ -1886,7 +1955,7 @@ function observeChat() {
             if (!observerCooling) {
                 observerCooling = true;
                 console.warn('[Skit] другое расширение постоянно двигает разметку, пауза');
-                setTimeout(() => { observerCooling = false; observerMoves = 0; }, 2000);
+                setTimeout(() => { observerCooling = false; observerMoves = 0; scheduleEnsure(true); }, 2000);
             }
             return;
         }
@@ -1903,7 +1972,7 @@ function addMessageButtons() {
     document.querySelectorAll('#chat .mes[mesid]').forEach((mesEl) => {
         const id = Number(mesEl.getAttribute('mesid'));
         const message = chat[id];
-        if (!message || message.is_user || message.is_system) return;
+        if (!isBotPost(message)) return;
         if (mesEl.querySelector('.skt-mes-btn')) return;
         const slot = mesEl.querySelector('.extraMesButtons') || mesEl.querySelector('.mes_buttons');
         if (!slot) return;
@@ -1943,6 +2012,11 @@ function openLightbox(src) {
 }
 
 function onDocumentClick(event) {
+    // «Показать больше»: старые посты добавляются пачкой, досчитываем блоки и кнопки с повторами.
+    if (event.target.closest?.('#show_more_messages')) {
+        for (const ms of [300, 1000, 2500]) setTimeout(() => scheduleEnsure(true), ms);
+        return;
+    }
     const msgBtn = event.target.closest?.('.skt-mes-btn');
     if (msgBtn) {
         event.stopPropagation();
@@ -2015,6 +2089,7 @@ function onChatChanged() {
 function onGenerationStarted(type, params, dryRun) {
     if (dryRun) return;
     state.generating = true;
+    state.generatingSince = Date.now();
 }
 
 function onGenerationEnded() {
@@ -2489,6 +2564,11 @@ jQuery(async () => {
     observeChat();
     refreshChatControls();
     for (const ms of [300, 1000]) setTimeout(scheduleEnsure, ms);
+    // Страховка: раз в три секунды проверяем, что у всех ответов есть кнопка в меню.
+    setInterval(() => {
+        if (document.hidden || !getSettings().enabled) return;
+        if (chatNeedsButtons()) ensureBlocks();
+    }, 3000);
     setTimeout(deliverMailbox, 600);
 
     // Тихо подтягиваем список моделей активного провайдера: локалка может быть
