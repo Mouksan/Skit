@@ -13,6 +13,8 @@
  *  - рефы: читаются живьём из настроек Frame (как это делает Reel при импорте);
  *  - прикрепление блока к сообщению и слежение за разметкой: по мотивам Hearthtide.
  *
+ * 0.2.0: общая галка «авто во всех чатах» и исключение для чата, затемнение
+ *        при перегенерации, редактор промпта картинки.
  * 0.1.1: скрытые через /hide посты, запасной отпечаток для постов без времени,
  *        подгрузка старых постов («Показать больше»), тосты вместо тихих сбоев.
  */
@@ -165,6 +167,11 @@ const defaultSettings = Object.freeze({
 
     // Картинки, дорисованные после ухода из чата: ждут возвращения в него.
     // { chatId, key, messageId, image }
+    // Ставить сценки автоматически во всех чатах.
+    autoAll: false,
+    // Старую галку «авто в чате» уже перенесли в общую (один раз).
+    autoMigrated: false,
+
     mailbox: [],
     debug: false,
 });
@@ -198,6 +205,8 @@ const state = {
     generating: false,
     // Когда началась генерация основной модели: страховка, если событие конца не пришло.
     generatingSince: 0,
+    // Открытый редактор промпта: { key, el }. Один на всю таверну.
+    editor: null,
 };
 
 function skitLog(level, ...args) {
@@ -267,17 +276,34 @@ function getChatState() {
     return chatState;
 }
 
+/**
+ * Авто включено, если стоит общая галка или в этом чате раньше отмечали старую
+ * (до 0.2.0). Исключение чата («не ставить») сильнее обоих.
+ */
 function isAutoOn() {
-    return getChatState()?.auto === true;
+    const chatState = getChatState();
+    if (!chatState || chatState.autoOff === true) return false;
+    return getSettings().autoAll || chatState.auto === true;
 }
 
-async function setAuto(value) {
+async function setAutoOff(value) {
     const chatState = getChatState();
     if (!chatState) return false;
-    chatState.auto = !!value;
+    chatState.autoOff = !!value;
     await getContext().saveMetadata();
-    skitLog('INFO', `Авто в чате ${getCurrentChatId()}: ${chatState.auto ? 'вкл' : 'выкл'}`);
+    skitLog('INFO', `Исключение из авто в чате ${getCurrentChatId()}: ${chatState.autoOff ? 'да' : 'нет'}`);
     return true;
+}
+
+/** Один раз при первом открытом чате: если в нём было «авто», включаем общую галку. */
+function migrateAutoSetting() {
+    const settings = getSettings();
+    if (settings.autoMigrated) return;
+    const chatState = getChatState();
+    if (!chatState) return;
+    if (chatState.auto === true) settings.autoAll = true;
+    settings.autoMigrated = true;
+    saveSettings();
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -900,6 +926,8 @@ async function makeScene(messageId) {
     }
     const job = { controller: new AbortController(), cancelReason: null, epoch: state.epoch, target };
     state.jobs.set(target.key, job);
+    // Новая сценка отменяет правку старого промпта.
+    if (state.editor?.key === target.key) state.editor = null;
 
     const found = findSwipeByKey(target.key, messageId);
     const hadScene = !!(found && readSwipeData(getContext().chat[found.messageId], found.swipeIdx)?.scene);
@@ -966,7 +994,7 @@ async function makeScene(messageId) {
         status: 'ready',
         scene: { prompt: parsed.prompt, lines: parsed.lines },
         sceneAt: Date.now(),
-        image: null,
+        // Старую картинку не убираем: пока рисуется новая, она висит затемнённой.
         drawStatus: null,
         drawError: null,
         error: null,
@@ -1753,12 +1781,13 @@ function renderScript(lines) {
     }).join('');
 }
 
-function renderFoot(disabled) {
+function renderFoot(disabled, edited = false) {
     const dis = disabled ? ' disabled' : '';
+    const rewriteTitle = edited ? 'Переписать сценку (твоя правка промпта пропадёт)' : 'Переписать сценку';
     return `<div class="skt-foot">
         <button type="button" class="skt-cat" data-act="redraw" title="Переснять картинку" aria-label="Переснять картинку"${dis}>${CAT_WINK_SVG}</button>
         <span class="skt-foot-text">${CAT_SMALL_SVG}<span>${escapeHtml(FOOTER_TEXT)}</span>${CAT_SMALL_SVG}</span>
-        <button type="button" class="skt-cat" data-act="rewrite" title="Переписать сценку" aria-label="Переписать сценку"${dis}>${CAT_BLEP_SVG}</button>
+        <button type="button" class="skt-cat" data-act="rewrite" title="${rewriteTitle}" aria-label="${rewriteTitle}"${dis}>${CAT_BLEP_SVG}</button>
     </div>`;
 }
 
@@ -1784,7 +1813,24 @@ function renderBody(messageId) {
         };
     }
 
-    // Пишется текст: заглушки с обеих сторон.
+    // Переписывается готовая сценка: старые картинка и текст на месте, затемнены.
+    if (writing && scene) {
+        const old = data.image?.path
+            ? `<img class="skt-pic-img" src="${escapeHtml(data.image.path)}" alt="">`
+            : '';
+        return {
+            label: '',
+            html: `<div class="skt-stage-wrap">
+                <div class="skt-stage skt-stale" style="--skt-ar:${aspect}">
+                    <div class="skt-pic">${old}</div>
+                    <div class="skt-script">${renderScript(scene.lines)}</div>
+                </div>
+                <div class="skt-over">Занавес поднимается…</div>
+            </div>${renderFoot(true)}`,
+        };
+    }
+
+    // Пишется первая сценка: заглушки с обеих сторон.
     if (writing) {
         return {
             label: '',
@@ -1819,11 +1865,12 @@ function renderBody(messageId) {
     // Сценка готова. Картинка: есть / рисуется / не вышла.
     let pic;
     const drawing = data.drawStatus === 'drawing' && state.drawJobs.has(key);
+    const retryingNow = !!state.drawJobs.get(key)?.retrying;
+    const busyText = retryingNow ? 'Банана занята, пробую ещё раз…' : 'Рисую чибиков…';
     if (data.image?.path) {
         pic = `<button type="button" class="skt-pic-open" data-act="zoom" data-src="${escapeHtml(data.image.path)}" title="Открыть крупно" aria-label="Открыть картинку крупно"><img class="skt-pic-img" src="${escapeHtml(data.image.path)}" alt="" loading="lazy"></button>`;
     } else if (drawing || !data.drawStatus) {
-        const retrying = state.drawJobs.get(key)?.retrying;
-        pic = `<div class="skt-pic-wait">${retrying ? 'Банана занята, пробую ещё раз…' : 'Рисую чибиков…'}</div>`;
+        pic = `<div class="skt-pic-wait">${busyText}</div>`;
     } else {
         const stale = data.drawStatus === 'drawing' ? 'рисование прервалось, страницу перезагрузили' : String(data.drawError || '');
         pic = `<div class="skt-pic-fail">
@@ -1833,13 +1880,17 @@ function renderBody(messageId) {
         </div>`;
     }
 
+    const redrawing = drawing && !!data.image?.path;
+    if (redrawing) pic += `<div class="skt-over">${busyText}</div>`;
     const busyDraw = drawing || (!data.image?.path && !data.drawStatus);
+    const pencil = '<button type="button" class="skt-pic-edit" data-act="edit" title="Править промпт картинки" aria-label="Править промпт картинки"><i class="fa-solid fa-pencil"></i></button>';
+    const edited = !!scene.promptOriginal && scene.promptOriginal !== scene.prompt;
     return {
         label: '',
         html: `<div class="skt-stage" style="--skt-ar:${aspect}">
-            <div class="skt-pic">${pic}</div>
+            <div class="skt-pic${redrawing ? ' skt-busy' : ''}">${pic}${pencil}</div>
             <div class="skt-script">${renderScript(scene.lines)}</div>
-        </div>${renderFoot(busyDraw)}`,
+        </div>${renderFoot(busyDraw, edited)}`,
     };
 }
 
@@ -1876,11 +1927,116 @@ function ensureBlock(messageId, mesEl) {
         block.dataset.mes = String(messageId);
     }
     if (!placeBlock(mesEl, block)) return;
-    const html = renderBlockHtml(messageId);
-    if (lastHtml.get(block) !== html || !block.firstChild) {
-        block.innerHTML = html;
-        lastHtml.set(block, html);
+    // Перерисовывается только .skt-main: редактор промпта лежит рядом и не теряет текст и курсор.
+    let main = block.querySelector(':scope > .skt-main');
+    if (!main) {
+        main = document.createElement('div');
+        main.className = 'skt-main';
+        block.prepend(main);
     }
+    const html = renderBlockHtml(messageId);
+    if (lastHtml.get(main) !== html || !main.firstChild) {
+        main.innerHTML = html;
+        lastHtml.set(main, html);
+    }
+    const message = getContext().chat?.[messageId];
+    const key = getSwipeKey(message, getCurrentSwipeIdx(message));
+    const mine = !!state.editor && state.editor.key === key && !isCollapsed(message);
+    const shown = block.querySelector(':scope > .skt-editor');
+    if (shown && (!mine || shown !== state.editor.el)) shown.remove();
+    if (mine && state.editor.el.parentElement !== block) block.appendChild(state.editor.el);
+}
+
+// ─── Редактор промпта картинки ───────────────────────────────────────────
+
+/** Что уйдёт с картинкой при таком промпте: та же функция подбора, что и при рисовании. */
+function describeRefs(prompt, lines) {
+    if (!getSettings().sendRefs) return ['Отправка рефов выключена в настройках'];
+    const all = getFrameRefEntries();
+    if (!all.length) return ['Во Frame для этого чата рефов нет'];
+    const sent = pickRefEntries(prompt, lines);
+    const name = (entry) => displayName(entry.names) || '?';
+    const out = [];
+    if (sent.length) {
+        // Реф может уйти из-за имени в репликах, даже если в промпте его нет: помечаем.
+        const list = sent.map(e => (e.always || nameMatchesText(e.names, prompt)) ? name(e) : `${name(e)} (по репликам)`);
+        out.push(`Рефы уйдут: ${list.join(', ')}`);
+    } else {
+        out.push('Рефы не уйдут: имён из Frame нет ни в промпте, ни в репликах');
+    }
+    const missing = all.filter(e => !nameMatchesText(e.names, prompt));
+    if (missing.length) out.push(`Есть во Frame, но нет в промпте: ${missing.map(name).join(', ')}`);
+    return out;
+}
+
+function sceneOf(messageId) {
+    return readSwipeData(getContext().chat?.[messageId])?.scene || null;
+}
+
+function closeEditor() {
+    state.editor = null;
+    scheduleEnsure(true);
+}
+
+function toggleEditor(messageId) {
+    const scene = sceneOf(messageId);
+    const target = makeTarget(messageId);
+    if (!scene || !target) return;
+    if (state.editor?.key === target.key) { closeEditor(); return; }
+
+    const el = document.createElement('div');
+    el.className = 'skt-editor';
+    el.innerHTML = `
+        <div class="skt-editor-title">Промпт картинки</div>
+        <textarea class="skt-editor-text" rows="9" spellcheck="false" aria-label="Промпт картинки"></textarea>
+        <div class="skt-editor-hint">Пиши по-английски и называй персонажей по именам, так подхватятся рефы.</div>
+        <div class="skt-editor-refs" aria-live="polite"></div>
+        <div class="skt-editor-btns">
+            <button type="button" class="skt-btn" data-act="draw-prompt">Нарисовать</button>
+            <button type="button" class="skt-btn" data-act="orig-prompt">Как написала модель</button>
+            <button type="button" class="skt-btn" data-act="close-edit">Отмена</button>
+        </div>`;
+    const textarea = el.querySelector('textarea');
+    textarea.value = scene.prompt;
+    const original = scene.promptOriginal || scene.prompt;
+    const update = () => {
+        el.querySelector('.skt-editor-refs').innerHTML = describeRefs(textarea.value, scene.lines)
+            .map(line => `<div>${escapeHtml(line)}</div>`).join('');
+        el.querySelector('[data-act="orig-prompt"]').hidden = textarea.value === original;
+    };
+    textarea.addEventListener('input', update);
+    // Горячие клавиши таверны не должны реагировать на набор в поле.
+    el.addEventListener('keydown', (e) => e.stopPropagation());
+    state.editor = { key: target.key, el, original, update };
+    update();
+    ensureBlocks();
+}
+
+function resetEditorPrompt() {
+    if (!state.editor) return;
+    state.editor.el.querySelector('textarea').value = state.editor.original;
+    state.editor.update();
+}
+
+async function drawFromEditor(messageId) {
+    const target = makeTarget(messageId);
+    if (!state.editor || !target || state.editor.key !== target.key) return;
+    const prompt = state.editor.el.querySelector('textarea').value.trim();
+    if (!prompt) {
+        toastr.warning('Промпт пустой', TOAST_TITLE, { timeOut: 3000 });
+        return;
+    }
+    if (state.jobs.has(target.key)) {
+        toastr.info('Сначала дождись новой сценки', TOAST_TITLE, { timeOut: 3000 });
+        return;
+    }
+    const scene = sceneOf(messageId);
+    if (!scene) return;
+    state.editor = null;
+    const result = await writeSwipeData(target, {
+        scene: { ...scene, prompt, promptOriginal: scene.promptOriginal || scene.prompt },
+    });
+    if (result === 'ok') runDraw(target);
 }
 
 function removeAllBlocks() {
@@ -2034,6 +2190,10 @@ function onDocumentClick(event) {
     if (act === 'toggle') toggleCollapsed(id);
     else if (act === 'make' || act === 'rewrite') makeScene(id);
     else if (act === 'redraw') runDraw(makeTarget(id));
+    else if (act === 'edit') toggleEditor(id);
+    else if (act === 'draw-prompt') drawFromEditor(id);
+    else if (act === 'orig-prompt') resetEditorPrompt();
+    else if (act === 'close-edit') closeEditor();
     else if (act === 'zoom') openLightbox(control.dataset.src);
 }
 
@@ -2075,6 +2235,8 @@ function onChatChanged() {
     state.chatId = getCurrentChatId();
     state.generating = false;
     skitLog('INFO', `Смена чата → ${state.chatId || 'лендинг'}, эпоха ${state.epoch}`);
+    state.editor = null;
+    migrateAutoSetting();
     refreshChatControls();
     scheduleEnsure();
     // Таверна дорисовывает сообщения после события: раскладываем почту чуть позже.
@@ -2161,16 +2323,18 @@ function setupProfileDropdown() {
 /** Галка «Авто» отражает текущий чат; на лендинге неактивна. */
 function refreshChatControls() {
     const hasChat = !!getCurrentChatId();
-    const checkbox = document.getElementById('skt_auto_chat');
+    const all = document.getElementById('skt_auto_all');
+    if (all) all.checked = getSettings().autoAll;
+    const checkbox = document.getElementById('skt_auto_off');
     if (checkbox) {
         checkbox.disabled = !hasChat;
-        checkbox.checked = hasChat && isAutoOn();
+        checkbox.checked = hasChat && getChatState()?.autoOff === true;
     }
     const hint = document.getElementById('skt_auto_hint');
     if (hint) {
         hint.textContent = hasChat
-            ? 'Запоминается отдельно для каждого чата.'
-            : 'Открой чат, чтобы включить.';
+            ? 'Только для этого чата. Кнопки в блоке работают как обычно.'
+            : 'Открой чат, чтобы поставить исключение.';
     }
 }
 
@@ -2248,8 +2412,14 @@ function buildSettingsPanel() {
 
                     ${cat('fa-masks-theater', 'Этот чат и блок', `
                         <label class="checkbox_label skt-section">
-                            <input type="checkbox" id="skt_auto_chat">
-                            <span>Ставить сценки автоматически в этом чате</span>
+                            <input type="checkbox" id="skt_auto_all" ${settings.autoAll ? 'checked' : ''}>
+                            <span>Ставить сценки автоматически во всех чатах</span>
+                        </label>
+                        <div class="skt-hint">Новые чаты подхватывают сразу, в самом чате ничего включать не нужно.</div>
+
+                        <label class="checkbox_label skt-section">
+                            <input type="checkbox" id="skt_auto_off">
+                            <span>Не ставить сценки автоматически в этом чате</span>
                         </label>
                         <div class="skt-hint" id="skt_auto_hint"></div>
 
@@ -2419,8 +2589,13 @@ function buildSettingsPanel() {
     });
 
     bindCheck('skt_enabled', 'enabled', () => scheduleEnsure(true));
-    byId('skt_auto_chat').addEventListener('change', async (e) => {
-        const ok = await setAuto(e.target.checked);
+    byId('skt_auto_all').addEventListener('change', (e) => {
+        getSettings().autoAll = !!e.target.checked;
+        getSettings().autoMigrated = true;
+        saveSettings();
+    });
+    byId('skt_auto_off').addEventListener('change', async (e) => {
+        const ok = await setAutoOff(e.target.checked);
         if (!ok) e.target.checked = false;
         refreshChatControls();
     });
@@ -2550,6 +2725,9 @@ jQuery(async () => {
     buildSettingsPanel();
 
     state.chatId = getCurrentChatId();
+    migrateAutoSetting();
+    const autoBox = document.getElementById('skt_auto_all');
+    if (autoBox) autoBox.checked = getSettings().autoAll;
 
     context.eventSource.on(types.CHAT_CHANGED, onChatChanged);
     context.eventSource.on(types.CHARACTER_MESSAGE_RENDERED, onCharacterMessageRendered);

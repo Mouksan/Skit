@@ -346,6 +346,116 @@
     .skt-chev { transition: none; }
 }
 
+/* Перегенерация: старое затемнено, поверх подпись. */
+.skt-stage-wrap { position: relative; }
+
+.skt-stale {
+    filter: brightness(0.4) blur(1.5px);
+    pointer-events: none;
+}
+
+.skt-pic.skt-busy .skt-pic-img { filter: brightness(0.4) blur(2px); }
+
+.skt-over {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    font-style: italic;
+    text-align: center;
+    color: #fff;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
+    pointer-events: none;
+}
+
+/* Карандаш в углу картинки. */
+.skt-pic-edit {
+    appearance: none;
+    -webkit-appearance: none;
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    z-index: 3;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    border-radius: 9px;
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    font-size: 13px;
+    opacity: 0.8;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+.skt-pic-edit:hover { opacity: 1; }
+
+.skt-pic-edit:focus-visible {
+    outline: 2px solid var(--skt-accent);
+    outline-offset: 2px;
+}
+
+/* Редактор промпта: крупное поле, обычный размер шрифта. */
+.skt-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--skt-line);
+}
+
+.skt-editor-title {
+    font-weight: 700;
+    color: var(--skt-name);
+}
+
+.skt-block textarea.skt-editor-text {
+    width: 100%;
+    min-height: 190px;
+    margin: 0;
+    padding: 10px 12px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.35);
+    color: var(--skt-text);
+    font-family: var(--skt-serif);
+    font-size: 1.05em;
+    line-height: 1.5;
+    resize: vertical;
+}
+
+.skt-editor-hint {
+    font-size: 0.85em;
+    font-style: italic;
+    opacity: 0.65;
+}
+
+.skt-editor-refs {
+    font-size: 0.92em;
+    overflow-wrap: anywhere;
+}
+
+.skt-editor-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.skt-editor .skt-btn {
+    min-height: 36px;
+    font-size: 0.95em;
+}
+
+.skt-editor .skt-btn[hidden] { display: none; }
+
 /* Картинка крупно. */
 .skt-lightbox {
     position: fixed;
