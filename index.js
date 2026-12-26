@@ -13,6 +13,7 @@
  *  - рефы: читаются живьём из настроек Frame (как это делает Reel при импорте);
  *  - прикрепление блока к сообщению и слежение за разметкой: по мотивам Hearthtide.
  *
+ * 0.2.1: сторону реплики юзера помечает сама модель значком «>».
  * 0.2.0: общая галка «авто во всех чатах» и исключение для чата, затемнение
  *        при перегенерации, редактор промпта картинки.
  * 0.1.1: скрытые через /hide посты, запасной отпечаток для постов без времени,
@@ -82,6 +83,7 @@ SKIT RULES
 - Tone: {{tone}}
 - {{lines_min}} to {{lines_max}} lines in total.
 - Speech line format: Name: text. The name is how people call that character in the story (a short natural form or a nickname is fine), then a colon, then what they say. No quotation marks, no markdown.
+- The user's character is the one described in USER PERSONA. Start every speech line of that character with the symbol > (for example: > Name: text), whatever form of the name you use. Never put > before another character's line or before a stage direction.
 - Stage directions: at most two, each on its own line, in round brackets, one short sentence, for example (Кто-то прячется за кофемашиной.)
 - Do not retell the POST. Find the funny angle: exaggeration, an awkward misunderstanding, a deadpan reply, a callback to the characters' quirks. The last line is the punchline.
 - Keep it affectionate. Never mean-spirited, never graphic.
@@ -837,6 +839,9 @@ function parseSceneLines(raw, maxLines = 14) {
         if (!line || /^(?:-{3,}|```.*)$/.test(line)) continue;
         // Маркеры списка и нумерация в начале строки.
         line = line.replace(/^(?:[-•–—]\s+|\d{1,2}[.)]\s+)/, '').trim();
+        // «>» в начале: реплика персонажа юзера, в блоке она встаёт справа.
+        const mine = /^(?:\*\*)?>/.test(line);
+        if (mine) line = line.replace(/^(\*\*)?>+\s*/, '$1').trim();
         if (!line) continue;
 
         const paren = line.match(/^[(（\[]\s*([\s\S]+?)\s*[)）\]]$/);
@@ -851,7 +856,7 @@ function parseSceneLines(raw, maxLines = 14) {
             // «Имя: (смущённо) текст» оставляем как есть, а «Имя: (вздыхает)» целиком — ремарка.
             const onlyParen = text.match(/^[(（]\s*([\s\S]+?)\s*[)）]$/);
             if (who && onlyParen) { out.push({ type: 'act', text: `${who}: ${onlyParen[1]}`.trim() }); continue; }
-            if (who && text) { out.push({ type: 'say', who, text }); continue; }
+            if (who && text) { out.push(mine ? { type: 'say', who, text, user: true } : { type: 'say', who, text }); continue; }
         }
         const text = cleanSpeech(line);
         if (text) out.push({ type: 'act', text });
@@ -1776,7 +1781,8 @@ function shouldShow(messageId) {
 function renderScript(lines) {
     return (Array.isArray(lines) ? lines : []).map((line) => {
         if (line.type === 'act') return `<div class="skt-act">(${escapeHtml(line.text)})</div>`;
-        const side = isUserSpeaker(line.who) ? ' skt-user' : '';
+        // Метка от модели; сравнение имён: запасной вариант, если она её забыла.
+        const side = line.user || isUserSpeaker(line.who) ? ' skt-user' : '';
         return `<div class="skt-line${side}"><div class="skt-who">${escapeHtml(line.who)}</div><div class="skt-said">${escapeHtml(line.text)}</div></div>`;
     }).join('');
 }
